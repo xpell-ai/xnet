@@ -172,3 +172,7 @@ node --test xnode/tests/binding.test.mjs xnode/tests/lifecycle.test.mjs
 ```
 
 The simulator accepts one event per invocation; it does not implement real Meta batches, webhook acknowledgment policy, outbound provider effects or distributed exactly-once execution. See [LLD sections 17–18](../../docs/xnet-technical-design-v0.1.md#18-phase-1c-mock-provider-gateway-implementation-record) for approved scope and verification evidence.
+
+## License
+
+`@xpell/xnet` is available under the [MIT License](LICENSE).
