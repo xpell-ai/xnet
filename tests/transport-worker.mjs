@@ -26,7 +26,7 @@ async function initialize(input) {
   now = input.now;
   if (input.role === 'server') {
     store = new SQLiteXNetStore({ _db_path: input.db, _claim_key: Buffer.alloc(32, 42), _clock: () => now, _limits: input.limits }); store.open();
-    host = createXNetWormholesHost({ _store: store, _clock: () => now, _hint_interval_ms: 20, _frame_limit: input.frame_limit ?? 20,
+    host = createXNetWormholesHost({ _store: store, _manual_advance: true, _clock: () => now, _hint_interval_ms: 20, _frame_limit: input.frame_limit ?? 20,
       _verify_credential: token => {
         const index = input.tokens.findIndex(t => hash(token) === hash(t));
         return index >= 0 && !input.revoked?.includes(index)
@@ -91,7 +91,7 @@ async function initialize(input) {
     }
   }
   await _x.loadModuleAsync(new Agent());
-  client = createXNetClient({ _url: input.url, _address: input.address, _credential: () => input.token,
+  client = createXNetClient({ _url: input.url, _address: input.address, _credential: () => input.token, _manual_advance: true,
     _handlers: input.no_handler ? {} : { 'mock.inbound-text.v1': { _module: 'sim-agent', _op: 'process-message' } }, _clock: () => now,
     _max_drain: 1, _call_timeout_ms: 40, _connect_timeout_ms: 300, _reconnect_base_ms: 10, _reconnect_max_ms: 100 });
   await _x.loadModuleAsync(client); await client.start();

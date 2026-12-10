@@ -70,7 +70,7 @@ await node.start({ ...host.nodeOptions(), _work_folder: isolatedWorkFolder });
 const server = node._web_server._secured_web_server ?? node._web_server._web_server;
 if (!server) throw new Error('Host server unavailable');
 await host.start(server);
-// Existing engine frames drive host._module; do not also install another driver.
+// The started SQLite host owns its availability and maintenance deadlines.
 // Shutdown: await host.stop(), then explicitly stop host-owned listeners/engine/services.
 ```
 
@@ -78,7 +78,7 @@ This is composition guidance, not a deployment script. `nodeOptions()` supplies 
 
 Every REQ revalidates the connection's credential, stable principal, server session and stored grant before the exact eight-operation allowlist. Register/renew/receive also require ACK permission. A private one-use command-object attestation carries authority to the module. Serialized `_ctx`, `_auth`, `_wid`, `_sid`, `_from` and `_to` never supply authority; gateway metadata is stripped before closed command validation. Payload identity/command fields remain ordinary data. Credentials and claim tokens are not logged by XNet.
 
-`start`, `stop`, `advance`, `nodeOptions`, and `_module` are the host surface. Frame maintenance visits at most `_frame_limit` sessions for cleanup and at most that many for hints, with separate fair cursors; defaults are 100, maximum 1000. `_max_connections` defaults to 1000, maximum 10,000. Pending work produces repeated `xnet.available` hints no faster than `_hint_interval_ms` (default 1000). No payload or claim is sent in a hint. A lost hint is recovered by a later explicit frame. Stop terminates owned sockets, releases valid registrations and closes the module/store; it does not stop XNode's HTTP listeners, Core engine or other services. Core has no module-unload API; restart uses a fresh process or the same adapter, not hot replacement by a second module object.
+The started SQLite host reacts to committed mailbox writes and owns a cancellable timer for retry, expiry and throttled availability deadlines. It checks the tenant and current registration before sending an advisory `xnet.available` hint. While work remains claimable, a lost hint is retried at `_hint_interval_ms` (default 1000). Each pass processes at most `_frame_limit` session work items (default 100, maximum 1000). `_max_connections` defaults to 1000. Hosts without store scheduling hooks and hosts using `_manual_advance: true` can keep an explicit driver. Stop cancels the timer, removes the store subscription, closes owned sockets and releases valid registrations.
 
 ## Node endpoint client
 
@@ -94,7 +94,7 @@ const client = createXNetClient({
 });
 await _x.loadModuleAsync(client);
 await client.start();
-// Drive through existing XModule frames OR await client.advance() explicitly.
+// The started Node client drives itself from validated hints and deadlines.
 client.stop();
 ```
 
@@ -102,13 +102,13 @@ client.stop();
 
 Each handler receives `{ envelope }` and returns canonical `XResponseOK` containing either a durable `XNetTargetReceipt`, or exactly `{ _outcome: 'retryable_failure' | 'permanent_failure' | 'uncertain' }`. Receipt tenant, endpoint, Message ID and idempotency key must match the dispatch. A missing handler is permanent failure; exceptions, failed/malformed responses or mismatched receipts become uncertain. The target must atomically commit its effect and receipt, or use an outbox/external idempotency policy. Handlers and credential verifiers must complete within their ownership deadline; arbitrary application side effects cannot be forcibly cancelled by this client.
 
-`_max_drain` defaults to 4 (maximum 100); a single guarded pass cannot overlap another. `_max_reconnect_attempts` defaults to 8 (maximum 100), with 1s base/60s capped exponential backoff, driven by explicit frames. Successful registration resets the reconnect budget. Connect/call deadlines default to 10s and are capped at 30s. Live-connection request timeouts preserve the receive key or pending ACK; three consecutive RPC failures reconnect with fresh AUTH. Connection replacement drops old claim capabilities; target receipt replay prevents a second committed effect. No arbitrary uncertain outcome is automatically retried.
+`_max_drain` defaults to 4 (maximum 100); a single guarded pass cannot overlap another. `_max_reconnect_attempts` defaults to 8 (maximum 100), with 1s base/60s capped exponential backoff, driven by a cancellable deadline. Successful registration resets the reconnect budget. Connect/call deadlines default to 10s and are capped at 30s. Live-connection request timeouts preserve the receive key or pending ACK; three consecutive RPC failures reconnect with fresh AUTH. Connection replacement drops old claim capabilities; target receipt replay prevents a second committed effect. No arbitrary uncertain outcome is automatically retried.
 
-**Accepted transport timing contract:** XNet adds no timers. Public `WHWSClient` itself starts a one-second request-timeout sweep and a connect-deadline timer using real time; it has no public injected-clock/frame interface. These existing transport timers are architecturally permitted, with `_auto_reconnect` explicitly disabled because it is unimplemented. XNet's own draining, renewal, retries, hint cadence and reconnect backoff use the injected clock and frames. Stop cancels XNet's pending lifecycle waits and closes the transport; it cannot cancel arbitrary handler work, and the SDK's connect timer may persist until its configured deadline.
+The Node client uses one cancellable wake for hints, bounded drain continuations, renewal, reconnect and live RPC replay. The wake keeps a standalone process alive between connections until the client stops or reaches its reconnect limit. `_manual_advance: true` supports fixtures with an injected clock. Wormholes retains its transport connect and request timeout handling. Stop cancels the client wake, fences pending waits and closes the socket. Application handler work owns its own cancellation and durable effect semantics.
 
 ## Delivery and deterministic driver
 
-`registerEndpoint(principal, address)` creates a registration with a durable per-endpoint epoch. Trusted local callers retain the Phase 1A behavior without physical IDs. Gateway registrations additionally bind server-owned connection/session GUIDs. One host process owns the mailbox. Multiple SQLite connections used by that host must share the same explicit `_instance_id` and claim key. A fresh host instance fences old registrations; multi-node takeover/ownership is not supported.
+`registerEndpoint(principal, address)` creates a registration with a durable per-endpoint epoch. Trusted local callers retain the Phase 1A behavior without physical IDs. Gateway registrations additionally bind server-owned connection/session GUIDs. One host process owns the mailbox. SQLite connections to the same mailbox in that process must share the same explicit `_instance_id` and claim key. The started host receives scheduling notifications after work commits on any of those connections, including connections opened by Node worker threads in the same process. A fresh host instance fences old registrations; multi-node takeover/ownership is not supported.
 
 `claimNext(principal, registration_id, request_key)` returns one lease or `null`. Reusing a live request key returns the same active attempt/token. A second independent request receives no extra credit while the endpoint has an active claim. `markDispatched` durably records dispatch initiation; the module's `receive-next` performs both steps. This does not establish transport receipt or business processing.
 
@@ -122,7 +122,7 @@ States are `queued → leased → dispatched → processed`, with explicit `retr
 
 Envelopes remain bounded to 64 KiB and depth 16 (including the envelope root); a host may lower the byte limit. Dispatch validation permits one additional wrapper level and 2 KiB of bounded wrapper overhead, including worst-case token escaping, while independently retaining the envelope limits. Canonical command validation similarly allows its parameter wrapper. Oversized or overdeep new messages fail before acceptance.
 
-Call `module.advance()` or `store.advance()` from a deterministic driver after advancing the injected clock. A pass handles at most the configured `_advance_limit` (default 100). It expires work, converts expired leases to retry eligibility, and makes due retries queued. Retry due times persist; the durable core adds no timers or scheduler. The optional `_advance_on_frame: true` uses XModule frames without overlapping work; it is off by default for local composition and enabled by the Wormholes host. Frame errors stop readiness until explicit host recovery.
+Call `module.advance()` or `store.advance()` from a deterministic driver after advancing the injected clock. A pass handles at most the configured `_advance_limit` (default 100). It expires work, converts expired leases to retry eligibility, and makes due retries queued. Retry due times persist; the durable core adds no timers or scheduler. The optional `_advance_on_frame: true` uses XModule frames without overlapping work; it is off by default for local composition and available in the Wormholes host’s explicit driving mode. Frame errors stop readiness until explicit host recovery.
 
 Consumers own their durable processing ledger and must atomically protect effects plus receipt, or use an outbox/external idempotency policy. XNet records an asserted processed receipt; it cannot atomically commit a different consumer/provider store. The tests simulate a separate durable target ledger and prove one effect when an ACK is lost. Provider acceptance and recipient delivery remain different future observations. This is at-least-once delivery, not distributed exactly-once effects.
 

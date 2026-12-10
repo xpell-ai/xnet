@@ -4,7 +4,8 @@ import type { XCommandData } from "@xpell/core";
 import { createWormholesRestRouter, createWormholesWSServer, wsGetConn, wsSendToWid } from "@xpell/node";
 import type { WHContext, WHGatewayOptions, XWebRouteContributor } from "@xpell/node";
 import { assertXNetContract, assertXNetJson, XNET_AVAILABLE_EVENT, XNetError, xnetReject } from "../shared/index.js";
-import type { XNetEndpointRegistration } from "../shared/index.js";
+import { Deadline } from "../Deadline.js";
+import type { XNetAddress, XNetEndpointRegistration } from "../shared/index.js";
 import { createXNetModule, XNET_OPS } from "./XNetModule.js";
 import type { XNetPrincipal, XNetPrincipalGrant, XNetStore } from "./contracts.js";
 
@@ -14,8 +15,10 @@ export interface XNetCredentialIdentity {
 }
 export interface XNetWormholesHostOptions {
   readonly _store: XNetStore;
-  /** Host-owned, bounded verifier. Called on AUTH and again for every request/frame use. */
+  /** Host-owned, bounded verifier. Called on AUTH and again for every request and availability hint. */
   readonly _verify_credential: (token: string) => XNetCredentialIdentity | undefined | Promise<XNetCredentialIdentity | undefined>;
+  /** Explicit driving for deterministic fixtures and stores without scheduling hooks. */
+  readonly _manual_advance?: boolean;
   readonly _clock?: () => number;
   readonly _frame_limit?: number;
   readonly _max_connections?: number;
@@ -31,7 +34,7 @@ const permission: Record<string, XNetPrincipalGrant['_permissions'][number]> = {
 };
 const denied = () => new XError("E_XNET_FORBIDDEN", "XNet request rejected");
 
-/** Composition adapter, not another XModule or HTTP server. No import/start timers. */
+/** Composition adapter, not another XModule or HTTP server. Scheduling is owned by the started host. */
 export class XNetWormholesHost {
   readonly _module;
   private readonly options: XNetWormholesHostOptions;
@@ -44,6 +47,13 @@ export class XNetWormholesHost {
   private readonly frameLimit: number;
   private readonly maxConnections: number;
   private readonly hintInterval: number;
+  private readonly automatic: boolean;
+  private readonly timer = new Deadline();
+  private readonly hints = new Map<Session, number>();
+  private unsubscribe?: () => void;
+  private generation = 0;
+  private working = false;
+  private wakeQueued = false;
 
   constructor(options: XNetWormholesHostOptions) {
     this.options = { ...options };
@@ -52,11 +62,16 @@ export class XNetWormholesHost {
     if (!options._store || typeof options._verify_credential !== "function"
       || ![this.frameLimit, this.maxConnections, this.hintInterval].every(n => Number.isSafeInteger(n) && n > 0)
       || this.frameLimit > 1000 || this.maxConnections > 10_000) xnetReject("E_XNET_INVALID_CONFIG");
-    this._module = createXNetModule({ _store: options._store, _advance_on_frame: true,
+    this.automatic = !options._manual_advance && !!options._store.onSchedulingChange && !!options._store.nextDeadline;
+    this._module = createXNetModule({ _store: options._store, _advance_on_frame: !this.automatic,
       _authorize: command => this.consumeAttestation(command),
       _on_registration: (p, r) => {
         const s = p._connection_id && this.sessions.get(p._connection_id);
-        if (s && s.principal._session_id === p._session_id) { s.registration = r; s.nextHint = 0; }
+        if (s && s.principal._session_id === p._session_id) {
+          if (s.registration?._id !== r._id) s.nextHint = 0;
+          s.registration = r;
+          this.queueHint(s);
+        }
       },
       _frame_work: () => this.maintain(),
     });
@@ -77,15 +92,27 @@ export class XNetWormholesHost {
     const loaded = _x.getModule("xnet");
     if (loaded && loaded !== this._module) xnetReject("E_XNET_OWNER_CONFLICT");
     if (!loaded) await _x.loadModuleAsync(this._module);
-    this._module.start(); this.running = true;
+    this._module.start(); this.running = true; this.generation++;
     try {
       this.wss = createWormholesWSServer(server, { ...this.gatewayOptions(), _path: "/wh/v2",
         _max_payload_bytes: 128 * 1024, _log_connect: false, _log_messages: false });
       this.wss.on("connection", ws => { if (this.wss!.clients.size > this.maxConnections) ws.terminate(); });
-    } catch { this.running = false; this._module.stop(); throw new XNetError("E_XNET_NOT_READY"); }
+      if (this.automatic) {
+        this.unsubscribe = this.options._store.onSchedulingChange!(addresses => this.committed(addresses));
+        this.wake();
+      }
+    } catch {
+      await this.stop();
+      throw new XNetError("E_XNET_NOT_READY");
+    }
   }
   async stop(): Promise<void> {
     this.running = false;
+    this.generation++;
+    this.timer.clear();
+    this.wakeQueued = false;
+    this.unsubscribe?.(); this.unsubscribe = undefined;
+    this.hints.clear();
     for (const s of this.sessions.values()) this.release(s);
     this.sessions.clear();
     const wss = this.wss; this.wss = undefined;
@@ -95,8 +122,113 @@ export class XNetWormholesHost {
     }
     this._module.stop();
   }
-  /** Deterministic alternative to engine frames. The module owns the overlap guard. */
-  async advance(): Promise<void> { if (this.running) await this._module.onFrame(0); }
+  /** Explicit driver for deterministic hosts and diagnostics. */
+  async advance(): Promise<void> {
+    if (!this.running) return;
+    if (this.automatic) await this.runScheduled();
+    else await this._module.onFrame(0);
+  }
+
+  private wake(): void {
+    if (this.running && this.automatic && !this.working && !this.wakeQueued) {
+      this.wakeQueued = true;
+      const now = this.now();
+      this.timer.arm(now, now, () => { void this.runScheduled(); });
+    }
+  }
+
+  private queueHint(s: Session): void {
+    if (!this.automatic) return;
+    this.hints.set(s, Math.max(this.now(), s.nextHint));
+    this.wake();
+  }
+
+  private committed(addresses: readonly XNetAddress[]): void {
+    const keys = new Set(addresses.map(address => `${address._tenant_id}:${address._endpoint_id}`));
+    for (const s of this.sessions.values()) {
+      const address = s.registration?._endpoint;
+      if (address && keys.has(`${address._tenant_id}:${address._endpoint_id}`)) this.queueHint(s);
+    }
+    this.wake();
+  }
+
+  private removeSession(s: Session): void {
+    const wid = s.principal._connection_id!;
+    if (this.sessions.get(wid) !== s) return;
+    this.sessions.delete(wid);
+    this.hints.delete(s);
+    this.release(s);
+  }
+
+  private async runScheduled(): Promise<void> {
+    if (!this.running || this.working) return;
+    this.timer.clear();
+    this.wakeQueued = false;
+    this.working = true;
+    const generation = this.generation;
+    let due = Infinity;
+    try {
+      const now = this.now();
+      const store = this.options._store;
+      if ((store.nextDeadline!() ?? Infinity) <= now) this._module.advance();
+      let budget = this.frameLimit;
+      for (const s of this.sessions.values()) {
+        if (Math.min(s.principal._auth_expires_at!, s.registration?._lease_expires_at ?? Infinity) > now) continue;
+        if (!budget) break;
+        budget--;
+        this.removeSession(s);
+        s.ctx._auth = { _authenticated: false };
+        wsGetConn(s.principal._connection_id!)?._ws.terminate();
+      }
+      for (const [s, time] of [...this.hints]) {
+        if (!budget) break;
+        if (time > now) continue;
+        budget--;
+        this.hints.delete(s);
+        const registration = s.registration;
+        if (!registration || !await this.revalidate(s)) {
+          if (this.generation !== generation) return;
+          if (this.sessions.get(s.principal._connection_id!) === s) {
+            this.removeSession(s);
+            s.ctx._auth = { _authenticated: false };
+            wsGetConn(s.principal._connection_id!)?._ws.terminate();
+          }
+          continue;
+        }
+        if (this.generation !== generation) return;
+        if (s.registration !== registration || !this.current(s)) continue;
+        try {
+          if (!store.hasPending(s.principal, registration._id)) continue;
+          const sent = wsSendToWid(s.principal._connection_id!, { _name: XNET_AVAILABLE_EVENT,
+            _args: [{ _registration_id: registration._id, _owner_epoch: registration._owner_epoch }] });
+          if (sent) {
+            s.nextHint = this.now() + this.hintInterval;
+            this.hints.set(s, s.nextHint);
+          }
+        } catch (error) {
+          // A failed check must never send a hint. Retry transient store failures.
+          if (!(error instanceof XNetError) || error._code === "E_XNET_STORE_UNAVAILABLE") {
+            this.hints.set(s, this.now() + this.hintInterval);
+          }
+        }
+      }
+      due = store.nextDeadline!() ?? Infinity;
+      for (const s of this.sessions.values()) {
+        due = Math.min(due, s.principal._auth_expires_at!, s.registration?._lease_expires_at ?? Infinity);
+      }
+      for (const time of this.hints.values()) due = Math.min(due, time);
+    } catch {
+      // Retry transient store failures with a bounded delay.
+      due = this.now() + 1000;
+    } finally {
+      this.working = false;
+      if (this.running) {
+        if (this.generation === generation) {
+          this.timer.arm(Number.isFinite(due) ? due : undefined, this.now(), () => { void this.runScheduled(); });
+        } else this.wake();
+      }
+    }
+  }
 
   private async verify(token: string): Promise<XNetCredentialIdentity | undefined> {
     try {
@@ -142,6 +274,16 @@ export class XNetWormholesHost {
           principal: { ...identity._principal, _connection_id: wid, _session_id: sid, _auth_expires_at: identity._expires_at },
           registration: old?.registration, nextHint: old?.nextHint ?? 0 };
         this.sessions.set(wid, s);
+        if (this.automatic) {
+          if (old) this.hints.delete(old);
+          else wsGetConn(wid)?._ws.once("close", () => {
+            const current = this.sessions.get(wid);
+            if (current) this.removeSession(current);
+            this.wake();
+          });
+          if (s.registration) this.queueHint(s);
+          else this.wake();
+        }
         return { _authenticated: true, _sid: sid, _user_id: identity._principal._principal_id, _auth_type: "xnet-host" };
       },
       _authorize_req: async (command, ctx) => {

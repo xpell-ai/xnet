@@ -1,4 +1,5 @@
 import { _x, _xu, XModule, XResponseOK, type XCommandData, type XResponseData, type XpellSkill } from "@xpell/core";
+import { Deadline } from "../Deadline.js";
 import { WHWSClient } from "@xpell/node";
 import { assertXNetAddress, assertXNetContract, assertXNetDispatch, assertXNetRegistration, assertXNetTargetReceipt,
   assertXNetJson, XNET_AVAILABLE_EVENT, XNetError, xnetReject } from "../shared/index.js";
@@ -13,6 +14,7 @@ export interface XNetClientOptions {
   /** Message type -> fixed local Core operation. Payloads cannot choose commands. */
   readonly _handlers: Readonly<Record<string, { readonly _module: string; readonly _op: string }>>;
   readonly _execute?: (command: XCommandData) => unknown | Promise<unknown>;
+  readonly _manual_advance?: boolean;
   readonly _clock?: () => number;
   readonly _max_drain?: number;
   readonly _max_reconnect_attempts?: number;
@@ -34,11 +36,49 @@ export const XNET_CLIENT_SKILL: XpellSkill & Record<string, unknown> = { _id: "x
   _readiness: { _checks: ["explicit_start", "authentication", "registration"] }, _examples: [],
   _exports: { _modules: [{ _name: "xnet-client", _scope: "server", _ops: Object.values(XNET_CLIENT_OPS) }] } };
 
-/** Node-only XModule. onFrame/advance drives all XNet work; EVT merely marks a hint. */
+// WHWSClient exposes event callbacks but no close callback. Observe its owned socket.
+class EndpointSocket extends WHWSClient {
+  onDisconnected?: () => void;
+
+  override close(): void {
+    const socket = this._ws;
+    if (socket && socket.readyState === socket.CONNECTING) {
+      // Keep the transport close handler attached so it clears the connect deadline.
+      this._ws = null;
+      socket.terminate();
+      return;
+    }
+    super.close();
+  }
+
+  override connect(): Promise<void> {
+    const previous = this._ws;
+    const connected = super.connect();
+    const socket = this._ws;
+    if (!socket || socket === previous) return connected;
+    return new Promise<void>((resolve, reject) => {
+      const closed = () => {
+        this.onDisconnected?.();
+        reject(new XNetError("E_XNET_TRANSPORT"));
+      };
+      socket.once("close", closed);
+      connected.then(resolve, error => {
+        socket.removeListener("close", closed);
+        reject(error);
+      });
+    });
+  }
+}
+
+/** Node endpoint with event and deadline driven delivery. */
 export class XNetClient extends XModule {
   static _name = "xnet-client"; static _ops = XNET_CLIENT_OPS; static _skill = XNET_CLIENT_SKILL;
   private readonly options: XNetClientOptions;
-  private wh?: WHWSClient;
+  private wh?: EndpointSocket;
+  // The owned client keeps running across the gap between connections until it stops or exhausts retries.
+  private readonly timer = new Deadline(true);
+  private replayAt = 0;
+  private hintVersion = 0;
   private registration?: XNetEndpointRegistration;
   private authenticatedPrincipal?: string;
   private authenticatedSession?: string;
@@ -88,19 +128,39 @@ export class XNetClient extends XModule {
   async _get_readiness() { return new XResponseOK(this.get_readiness()).toXData(); }
   async start(): Promise<void> {
     if (this.running) return;
-    this.running = true; this.generation++; this.reconnects = 0; this.nextConnect = 0; this.dirty = true;
+    this.running = true; this.generation++; this.reconnects = 0; this.nextConnect = 0; this.replayAt = 0; this.dirty = true;
     this.cancelled = new Promise<never>((_, reject) => { this.cancel = () => reject(new XNetError("E_XNET_STOPPED")); });
     void this.cancelled.catch(() => {});
     await this.advance();
   }
   stop(): void {
+    this.timer.clear();
     this.running = false; this.generation++; this.cancel?.(); this.cancel = undefined;
     this.wh?.close(); this.wh = undefined; this.registration = undefined;
     this.authenticatedPrincipal = undefined; this.authenticatedSession = undefined;
     this.pendingAck = undefined; this.receiveKey = undefined; this.state = "stopped";
   }
-  override async onFrame(frame_number: number): Promise<void> { await super.onFrame(frame_number); await this.advance(); }
-  private wait<T>(promise: Promise<T>): Promise<T> { return Promise.race([promise, this.cancelled]); }
+  override async onFrame(frame_number: number): Promise<void> {
+    await super.onFrame(frame_number);
+    if (this.options._manual_advance) await this.advance();
+  }
+  private arm(): void {
+    if (this.options._manual_advance || this.busy || !this.running) return;
+    const now = this.now();
+    let due = this.nextConnect;
+    if (this.wh) {
+      due = !this.wh.isOpen() ? now
+        : this.replayAt > now ? this.replayAt
+        : this.dirty || this.receiveKey || this.pendingAck ? now : this.renewAt;
+    }
+    this.timer.arm(due, now, () => { void this.advance(); });
+  }
+  private async wait<T>(promise: Promise<T>): Promise<T> {
+    const generation = this.generation;
+    const result = await Promise.race([promise, this.cancelled]);
+    if (!this.running || generation !== this.generation) throw new XNetError("E_XNET_STOPPED");
+    return result;
+  }
   private async call(op: string, params: Record<string, unknown>): Promise<any> {
     if (!this.wh?.isOpen()) throw new XNetError("E_XNET_TRANSPORT");
     const result = await this.wait(this.wh.call({ _module: "xnet", _op: op, _params: params }));
@@ -111,13 +171,17 @@ export class XNetClient extends XModule {
     if (value._endpoint._tenant_id !== this.options._address._tenant_id || value._endpoint._endpoint_id !== this.options._address._endpoint_id
       || !value._connection_id || value._session_id !== this.authenticatedSession
       || value._principal_id !== this.authenticatedPrincipal || value._lease_expires_at <= this.now()) xnetReject("E_XNET_FORBIDDEN");
+    const unchangedExpiry = this.registration?._lease_expires_at === value._lease_expires_at;
     this.registration = value;
-    this.renewAt = this.now() + Math.max(1, Math.floor((value._lease_expires_at - this.now()) / 3));
+    const now = this.now();
+    this.renewAt = unchangedExpiry ? value._lease_expires_at
+      : now + Math.max(1, Math.floor((value._lease_expires_at - now) / 3));
   }
   private reconnect(): void {
     this.wh?.close(); this.wh = undefined; this.registration = undefined;
     this.authenticatedPrincipal = undefined; this.authenticatedSession = undefined;
     this.receiveKey = undefined; this.pendingAck = undefined; this.dirty = true; this.rpcFailures = 0;
+    this.replayAt = 0;
     this.reconnects++;
     if (this.reconnects >= this.options._max_reconnect_attempts!) { this.running = false; this.state = "failed"; return; }
     this.nextConnect = this.now() + Math.min(this.options._reconnect_max_ms!, this.options._reconnect_base_ms! * 2 ** Math.min(this.reconnects - 1, 30));
@@ -125,21 +189,31 @@ export class XNetClient extends XModule {
   }
   async advance(): Promise<void> {
     if (!this.running || this.busy) return;
-    this.busy = true; const generation = this.generation;
+    if (!this.options._manual_advance && this.wh?.isOpen() && this.replayAt > this.now()) {
+      this.arm(); return;
+    }
+    this.busy = true;
+    this.timer.clear(); const generation = this.generation;
     try {
       if (!this.wh?.isOpen()) {
         if (this.wh) { this.reconnect(); return; }
         if (this.now() < this.nextConnect) return;
         this.state = "connecting";
-        const wh = new WHWSClient({ _url: this.options._url, _auto_reconnect: false, _log: false,
+        const wh = new EndpointSocket({ _url: this.options._url, _auto_reconnect: false, _log: false,
           _call_timeout_ms: this.options._call_timeout_ms, _connect_timeout_ms: this.options._connect_timeout_ms });
         this.wh = wh;
+        wh.onDisconnected = () => { if (this.wh === wh) this.arm(); };
         wh.onEvt(evt => {
           const hint = evt?._args?.[0];
           if (evt?._name !== XNET_AVAILABLE_EVENT) return;
           try {
             assertXNetContract("available", hint);
-            if (hint?._registration_id === this.registration?._id && hint?._owner_epoch === this.registration?._owner_epoch) this.dirty = true;
+            if (this.wh === wh && hint?._registration_id === this.registration?._id
+              && hint?._owner_epoch === this.registration?._owner_epoch) {
+              this.hintVersion++;
+              this.dirty = true;
+              this.arm();
+            }
           } catch { /* malformed/unrelated hints never dispatch commands */ }
         });
         await this.wait(wh.connect());
@@ -172,9 +246,10 @@ export class XNetClient extends XModule {
         }
         if (!this.dirty && !this.receiveKey) { this.state = "idle"; break; }
         this.receiveKey ??= _xu.guid();
+        const hintVersion = this.hintVersion;
         const value = await this.call("receive-next", { registration_id: this.registration!._id, request_key: this.receiveKey });
         this.rpcFailures = 0; this.lastError = undefined;
-        if (value?._empty === true) { this.receiveKey = undefined; this.dirty = false; this.state = "idle"; break; }
+        if (value?._empty === true) { this.receiveKey = undefined; this.dirty = this.hintVersion !== hintVersion; this.state = "idle"; break; }
         assertXNetDispatch(value); const dispatch: XNetDispatch = value;
         if (dispatch._registration_id !== this.registration!._id || dispatch._owner_epoch !== this.registration!._owner_epoch
           || dispatch._envelope._tenant_id !== this.options._address._tenant_id
@@ -195,8 +270,12 @@ export class XNetClient extends XModule {
       else if (code === "E_XNET_IDEMPOTENCY_CONFLICT" || code === "E_XNET_INVALID_MESSAGE") {
         this.wh?.close(); this.running = false; this.state = "failed";
       } else if (!this.wh?.isOpen() || code === "E_XNET_FORBIDDEN" || code === "E_XNET_OWNER_CONFLICT" || ++this.rpcFailures >= 3) this.reconnect();
-      // A live connection timeout retains the same receive key or ACK for replay.
-    } finally { this.busy = false; }
+      // Live RPC failures retain the same receive key or ACK and yield before replay.
+      if (this.running && this.wh?.isOpen()) this.replayAt = this.now() + this.options._reconnect_base_ms!;
+    } finally {
+      this.busy = false;
+      this.arm();
+    }
   }
   private async process(dispatch: XNetDispatch): Promise<Pick<XNetProcessingAck, "outcome" | "receipt_id">> {
     const type = dispatch._envelope._message_type;

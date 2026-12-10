@@ -56,6 +56,9 @@ export interface XNetStore {
   markDispatched(principal: XNetPrincipal, dispatch: XNetDispatch): void;
   acknowledge(principal: XNetPrincipal, ack: XNetProcessingAck): XNetMessageStatus;
   advance(limit?: number): number;
+  /** Host-only scheduling hooks for an open mailbox. Notifications describe committed mailbox changes. */
+  onSchedulingChange?(listener: (addresses: readonly XNetAddress[]) => void): () => void;
+  nextDeadline?(): number | undefined;
   /** Host-only bounded maintenance; retains all deduplication and ACK evidence. */
   cleanupTerminalPayloads(limit?: number): number;
   getStatus(principal: XNetPrincipal, message_id: string): XNetMessageStatus;
