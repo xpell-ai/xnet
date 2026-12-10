@@ -65,7 +65,7 @@ async function execute(op, data) {
       store = new SQLiteXNetStore({ _db_path: data.db, _clock: () => now, _claim_key: Buffer.alloc(32, 42),
         _limits: data.limits, _fault: point => { if (point === fault) throw new Error('synthetic rollback'); } });
       store.open();
-      host = createXNetWormholesHost({ _store: store, _clock: () => now, _hint_interval_ms: 1,
+      host = createXNetWormholesHost({ _store: store, _manual_advance: true, _clock: () => now, _hint_interval_ms: 1,
         _verify_credential: token => {
           const c = config.credentials.find(c => timingSafeEqual(hash(c._token), hash(token)));
           return c && !revoked.has(c._id) && c._id !== config.reject_credential

@@ -35,6 +35,25 @@ export class SQLiteXNetStore implements XNetStore {
   private readonly claimKey: Buffer;
   private readonly limits: typeof XNET_LIMITS;
   private readonly instanceId: string;
+  private readonly schedulingListeners = new Set<(addresses: readonly XNetAddress[]) => void>();
+
+  onSchedulingChange(listener: (addresses: readonly XNetAddress[]) => void): () => void {
+    this.schedulingListeners.add(listener);
+    return () => { this.schedulingListeners.delete(listener); };
+  }
+  private schedulingChange(addresses: readonly XNetAddress[] = []): void {
+    for (const listener of this.schedulingListeners) {
+      try { listener(addresses); } catch { /* Scheduling must not alter a committed result. */ }
+    }
+  }
+  nextDeadline(): number | undefined {
+    const row = this.get(`SELECT min(min(m.expires_at, CASE
+      WHEN d.state IN ('leased','dispatched') THEN d.claim_expires_at
+      WHEN d.state='retry_wait' THEN d.next_attempt_at ELSE m.expires_at END)) AS due
+      FROM xnet_delivery d JOIN xnet_message m ON m.tenant_id=d.tenant_id AND m.id=d.message_id
+      WHERE d.state IN ('queued','leased','dispatched','retry_wait')`);
+    return row?.due ?? undefined;
+  }
 
   constructor(options: XNetStoreOptions) {
     if (!options?._db_path || options._db_path === ":memory:" || !path.isAbsolute(options._db_path)
@@ -226,15 +245,18 @@ export class SQLiteXNetStore implements XNetStore {
     intents.forEach(assertXNetSubmitIntent);
     // Snapshot data before a host failure hook can mutate caller-owned objects.
     const batch: XNetSubmitIntent[] = JSON.parse(JSON.stringify(intents));
-    return this.tx(() => {
+    const ready: XNetAddress[] = [];
+    const accepted = this.tx(() => {
       const g = this.grant(principal, "submit");
       if (!g._source) xnetReject("E_XNET_FORBIDDEN");
       this.checkSource(g._tenant_id, g._source);
       const now = this.now();
-      return batch.map(intent => this.acceptOne(g, intent, now));
+      return batch.map(intent => this.acceptOne(g, intent, now, ready));
     });
+    if (ready.length) this.schedulingChange(ready);
+    return accepted;
   }
-  private acceptOne(g: XNetPrincipalGrant, intent: XNetSubmitIntent, now: number): XNetAcceptance {
+  private acceptOne(g: XNetPrincipalGrant, intent: XNetSubmitIntent, now: number, ready: XNetAddress[]): XNetAcceptance {
     const source = g._source!;
     if (intent.destination && (source._kind !== "endpoint" || intent.destination._tenant_id !== g._tenant_id)) xnetReject("E_XNET_FORBIDDEN");
     if (source._kind === "provider_account" && !intent.event_id) xnetReject();
@@ -290,6 +312,7 @@ export class SQLiteXNetStore implements XNetStore {
     this.run("INSERT INTO xnet_delivery(tenant_id,id,message_id,endpoint_id,state,next_attempt_at) VALUES (?,?,?,?,?,?)",
       g._tenant_id, _xu.guid(), envelope._message_id, r.endpoint_id, "queued", now);
     this.options._fault?.("accept.after-delivery");
+    ready.push(envelope._destination);
     return { _message_id: envelope._message_id, _stage: "durably_accepted", _duplicate: false, _accepted_at: now, _expires_at: envelope._expires_at };
   }
   private acceptance(row: Row, duplicate: boolean): XNetAcceptance {
@@ -361,7 +384,9 @@ export class SQLiteXNetStore implements XNetStore {
       const r = this.registration(p, registration_id, "receive"); const now = this.now();
       return !!this.get(`SELECT d.id FROM xnet_delivery d JOIN xnet_message m ON m.tenant_id=d.tenant_id AND m.id=d.message_id
         WHERE d.tenant_id=? AND d.endpoint_id=? AND d.state='queued' AND d.next_attempt_at<=? AND m.expires_at>?
-        AND d.attempt_count<? LIMIT 1`, p._tenant_id, r.endpoint_id, now, now, this.limits._max_attempts);
+        AND d.attempt_count<? AND NOT EXISTS (SELECT 1 FROM xnet_delivery active
+          WHERE active.tenant_id=d.tenant_id AND active.endpoint_id=d.endpoint_id
+          AND active.state IN ('leased','dispatched')) LIMIT 1`, p._tenant_id, r.endpoint_id, now, now, this.limits._max_attempts);
     });
   }
   private token(attempt: Row): string {
@@ -376,7 +401,7 @@ export class SQLiteXNetStore implements XNetStore {
   }
   claimNext(p: XNetPrincipal, registration_id: string, request_key: string): XNetDispatch | null {
     if (typeof request_key !== "string" || !request_key || request_key.length > 256) xnetReject();
-    return this.tx(() => {
+    const dispatch = this.tx(() => {
       const reg = this.registration(p, registration_id, "receive"); const now = this.now();
       const previous = this.get("SELECT * FROM xnet_attempt WHERE tenant_id=? AND registration_id=? AND request_key=?", p._tenant_id, reg.id, request_key);
       if (previous) {
@@ -404,6 +429,8 @@ export class SQLiteXNetStore implements XNetStore {
       if (result.changes !== 1) xnetReject("E_XNET_STALE_CLAIM");
       return this.dispatch({ ...d, attempt_id: attempt.id }, attempt, reg.expires_at);
     });
+    if (dispatch) this.schedulingChange();
+    return dispatch;
   }
 
   private validateClaim(p: XNetPrincipal, a: XNetProcessingAck, require_live: boolean): { d: Row; attempt: Row } {
@@ -430,7 +457,8 @@ export class SQLiteXNetStore implements XNetStore {
   }
   acknowledge(p: XNetPrincipal, ack: XNetProcessingAck): XNetMessageStatus {
     assertXNetProcessingAck(ack);
-    return this.tx(() => {
+    let ready: XNetAddress | undefined;
+    const status = this.tx(() => {
       const { d, attempt } = this.validateClaim(p, ack, false);
       const semantic = canonical({ outcome: ack.outcome, receipt_id: ack.receipt_id ?? null, error_code: ack.error_code ?? null });
       const previous = this.get("SELECT ack_json FROM xnet_ack WHERE tenant_id=? AND attempt_id=?", p._tenant_id, attempt.id);
@@ -449,19 +477,24 @@ export class SQLiteXNetStore implements XNetStore {
         state, now + this.backoff(d.attempt_count), ack.receipt_id ?? null, p._tenant_id, d.id);
       this.run("UPDATE xnet_attempt SET outcome=? WHERE tenant_id=? AND id=?", ack.outcome, p._tenant_id, attempt.id);
       if (["processed", "dead_letter"].includes(state)) this.recordTerminal(p._tenant_id, d.message_id, now);
+      ready = { _tenant_id: d.tenant_id, _endpoint_id: d.endpoint_id };
       return this.statusRow(p._tenant_id, d.message_id);
     });
+    if (ready) this.schedulingChange([ready]);
+    return status;
   }
   private backoff(attempt: number): number { return Math.min(this.limits._retry_max_ms, this.limits._retry_base_ms * 2 ** Math.min(attempt - 1, 30)); }
   advance(limit = this.limits._advance_limit): number {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > this.limits._advance_limit) xnetReject();
-    return this.tx(() => {
+    const ready: XNetAddress[] = [];
+    const changed = this.tx(() => {
       const now = this.now();
       const rows = this.connection().prepare(`SELECT d.*,m.expires_at FROM xnet_delivery d JOIN xnet_message m ON m.tenant_id=d.tenant_id AND m.id=d.message_id
         WHERE d.state IN ('queued','leased','dispatched','retry_wait') AND
         (m.expires_at<=? OR (d.state IN ('leased','dispatched') AND d.claim_expires_at<=?) OR (d.state='retry_wait' AND d.next_attempt_at<=?))
         ORDER BY min(m.expires_at,coalesce(d.claim_expires_at,d.next_attempt_at)),d.id LIMIT ?`).all(now, now, now, limit) as Row[];
       for (const d of rows) {
+        ready.push({ _tenant_id: d.tenant_id, _endpoint_id: d.endpoint_id });
         const expired = d.expires_at <= now;
         const lease = ["leased", "dispatched"].includes(d.state);
         const state = expired ? "expired" : d.attempt_count >= this.limits._max_attempts ? "dead_letter" : lease ? "retry_wait" : "queued";
@@ -472,6 +505,8 @@ export class SQLiteXNetStore implements XNetStore {
       }
       return rows.length;
     });
+    if (changed) this.schedulingChange(ready);
+    return changed;
   }
 
   private recordTerminal(tenant: string, message: string, now: number): void {
