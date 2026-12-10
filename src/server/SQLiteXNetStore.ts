@@ -3,6 +3,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { link, mkdtemp, open, rm } from "node:fs/promises";
 import path from "node:path";
+import { BroadcastChannel } from "node:worker_threads";
 import { _xu } from "@xpell/core";
 import {
   XNET_LIMITS, XNetError, xnetReject, assertXNetAddress, assertXNetBindingSource,
@@ -18,9 +19,16 @@ import { XNET_APPLICATION_ID, XNET_SCHEMA_V1, XNET_SCHEMA_V2, XNET_SCHEMA_VERSIO
 
 type Row = Record<string, any>;
 type SchedulingListener = (addresses: readonly XNetAddress[]) => void;
-// SQLite connections for one explicitly shared mailbox publish to the same in-process listeners.
-const mailboxListeners = new Map<string, Set<SchedulingListener>>();
+// Share one channel per subscribed mailbox in this isolate. BroadcastChannel
+// connects isolates in the same process; local callbacks stay synchronous.
+const mailboxSubscriptions = new Map<string, { listeners: Set<SchedulingListener>; channel: BroadcastChannel }>();
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+function notifySchedulingListeners(listeners: Set<SchedulingListener>, addresses: readonly XNetAddress[]): void {
+  for (const listener of [...listeners]) {
+    if (!listeners.has(listener)) continue;
+    try { listener(addresses); } catch { /* Scheduling must not alter a committed result. */ }
+  }
+}
 function canonical(v: any): string {
   if (v === null || typeof v !== "object") return JSON.stringify(v);
   if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
@@ -44,29 +52,40 @@ export class SQLiteXNetStore implements XNetStore {
   onSchedulingChange(listener: SchedulingListener): () => void {
     const identity = this.mailboxIdentity;
     if (identity === undefined) xnetReject("E_XNET_NOT_READY");
-    let listeners = mailboxListeners.get(identity);
-    if (!listeners) {
-      listeners = new Set();
-      mailboxListeners.set(identity, listeners);
+    let subscription = mailboxSubscriptions.get(identity);
+    if (!subscription) {
+      const listeners = new Set<SchedulingListener>();
+      const channel = new BroadcastChannel(identity);
+      channel.unref();
+      channel.onmessage = ({ data }) => notifySchedulingListeners(listeners, data);
+      subscription = { listeners, channel };
+      mailboxSubscriptions.set(identity, subscription);
     }
+    const { listeners, channel } = subscription;
     const notify: SchedulingListener = addresses => listener(addresses);
     listeners.add(notify);
     const unsubscribe = () => {
       if (!this.schedulingSubscriptions.delete(unsubscribe)) return;
       listeners.delete(notify);
-      if (!listeners.size) mailboxListeners.delete(identity);
+      if (!listeners.size) {
+        mailboxSubscriptions.delete(identity);
+        channel.close();
+      }
     };
     this.schedulingSubscriptions.add(unsubscribe);
     return unsubscribe;
   }
   private schedulingChange(addresses: readonly XNetAddress[] = []): void {
-    if (this.mailboxIdentity === undefined) return;
-    const listeners = mailboxListeners.get(this.mailboxIdentity);
-    if (!listeners) return;
-    for (const listener of [...listeners]) {
-      if (!listeners.has(listener)) continue;
-      try { listener(addresses); } catch { /* Scheduling must not alter a committed result. */ }
-    }
+    const identity = this.mailboxIdentity;
+    if (identity === undefined) return;
+    const local = mailboxSubscriptions.get(identity);
+    try {
+      // A writer-only connection can publish once without keeping a channel open.
+      const channel = local?.channel ?? new BroadcastChannel(identity);
+      try { channel.postMessage(addresses); }
+      finally { if (!local) channel.close(); }
+    } catch { /* An advisory wake must not turn a commit into a reported failure. */ }
+    if (local) notifySchedulingListeners(local.listeners, addresses);
   }
   nextDeadline(): number | undefined {
     const row = this.get(`SELECT min(min(m.expires_at, CASE
@@ -119,7 +138,7 @@ export class SQLiteXNetStore implements XNetStore {
     const file = realpathSync(db.name);
     const { dev, ino } = statSync(file, { bigint: true });
     const keyDigest = createHash("sha256").update(this.claimKey).digest("hex");
-    this.mailboxIdentity = JSON.stringify([file, String(dev), String(ino), this.instanceId, keyDigest]);
+    this.mailboxIdentity = `xpell:xnet:mailbox:${hash(JSON.stringify([file, String(dev), String(ino), this.instanceId, keyDigest]))}`;
     this.db = db;
   }
   private checkOwnership(db: Database.Database, allow_empty: boolean): number {
