@@ -75,7 +75,8 @@ export class XNetClient extends XModule {
   static _name = "xnet-client"; static _ops = XNET_CLIENT_OPS; static _skill = XNET_CLIENT_SKILL;
   private readonly options: XNetClientOptions;
   private wh?: EndpointSocket;
-  private readonly timer = new Deadline();
+  // The owned client keeps running across the gap between connections until it stops or exhausts retries.
+  private readonly timer = new Deadline(true);
   private replayAt = 0;
   private hintVersion = 0;
   private registration?: XNetEndpointRegistration;

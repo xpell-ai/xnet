@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { link, mkdtemp, open, rm } from "node:fs/promises";
 import path from "node:path";
 import { _xu } from "@xpell/core";
@@ -17,6 +17,9 @@ import type { XNetPrincipal, XNetPrincipalGrant, XNetProvisioning, XNetStore, XN
 import { XNET_APPLICATION_ID, XNET_SCHEMA_V1, XNET_SCHEMA_V2, XNET_SCHEMA_VERSION } from "./schema.js";
 
 type Row = Record<string, any>;
+type SchedulingListener = (addresses: readonly XNetAddress[]) => void;
+// SQLite connections for one explicitly shared mailbox publish to the same in-process listeners.
+const mailboxListeners = new Map<string, Set<SchedulingListener>>();
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 function canonical(v: any): string {
   if (v === null || typeof v !== "object") return JSON.stringify(v);
@@ -35,14 +38,33 @@ export class SQLiteXNetStore implements XNetStore {
   private readonly claimKey: Buffer;
   private readonly limits: typeof XNET_LIMITS;
   private readonly instanceId: string;
-  private readonly schedulingListeners = new Set<(addresses: readonly XNetAddress[]) => void>();
+  private mailboxIdentity?: string;
+  private readonly schedulingSubscriptions = new Set<() => void>();
 
-  onSchedulingChange(listener: (addresses: readonly XNetAddress[]) => void): () => void {
-    this.schedulingListeners.add(listener);
-    return () => { this.schedulingListeners.delete(listener); };
+  onSchedulingChange(listener: SchedulingListener): () => void {
+    const identity = this.mailboxIdentity;
+    if (identity === undefined) xnetReject("E_XNET_NOT_READY");
+    let listeners = mailboxListeners.get(identity);
+    if (!listeners) {
+      listeners = new Set();
+      mailboxListeners.set(identity, listeners);
+    }
+    const notify: SchedulingListener = addresses => listener(addresses);
+    listeners.add(notify);
+    const unsubscribe = () => {
+      if (!this.schedulingSubscriptions.delete(unsubscribe)) return;
+      listeners.delete(notify);
+      if (!listeners.size) mailboxListeners.delete(identity);
+    };
+    this.schedulingSubscriptions.add(unsubscribe);
+    return unsubscribe;
   }
   private schedulingChange(addresses: readonly XNetAddress[] = []): void {
-    for (const listener of this.schedulingListeners) {
+    if (this.mailboxIdentity === undefined) return;
+    const listeners = mailboxListeners.get(this.mailboxIdentity);
+    if (!listeners) return;
+    for (const listener of [...listeners]) {
+      if (!listeners.has(listener)) continue;
       try { listener(addresses); } catch { /* Scheduling must not alter a committed result. */ }
     }
   }
@@ -93,6 +115,13 @@ export class SQLiteXNetStore implements XNetStore {
     db.pragma("journal_mode = WAL");
     db.pragma("synchronous = FULL");
   }
+  private bindConnection(db: Database.Database): void {
+    const file = realpathSync(db.name);
+    const { dev, ino } = statSync(file, { bigint: true });
+    const keyDigest = createHash("sha256").update(this.claimKey).digest("hex");
+    this.mailboxIdentity = JSON.stringify([file, String(dev), String(ino), this.instanceId, keyDigest]);
+    this.db = db;
+  }
   private checkOwnership(db: Database.Database, allow_empty: boolean): number {
     const version = db.pragma("user_version", { simple: true }) as number;
     const owner = db.pragma("application_id", { simple: true });
@@ -114,7 +143,7 @@ export class SQLiteXNetStore implements XNetStore {
         db.pragma(`application_id = ${XNET_APPLICATION_ID}`);
         db.pragma(`user_version = ${XNET_SCHEMA_VERSION}`);
       }).immediate();
-      this.db = db;
+      this.bindConnection(db);
     } catch (e) { db.close(); if (e instanceof XNetError) throw e; throw new XNetError("E_XNET_STORE_UNAVAILABLE"); }
   }
   /** Opens only an already initialized supported schema; never migrates. */
@@ -123,10 +152,14 @@ export class SQLiteXNetStore implements XNetStore {
     let db: Database.Database | undefined;
     try {
       db = new Database(this.options._db_path, { fileMustExist: true });
-      this.checkOwnership(db, false); this.configure(db); this.db = db;
+      this.checkOwnership(db, false); this.configure(db); this.bindConnection(db);
     } catch (e) { db?.close(); if (e instanceof XNetError) throw e; throw new XNetError("E_XNET_NOT_READY"); }
   }
-  close(): void { this.db?.close(); this.db = undefined; }
+  close(): void {
+    for (const unsubscribe of this.schedulingSubscriptions) unsubscribe();
+    this.mailboxIdentity = undefined;
+    this.db?.close(); this.db = undefined;
+  }
   isOpen(): boolean { return this.db?.open === true; }
   getDiagnostics() {
     const d = this.connection();
